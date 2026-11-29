@@ -9,6 +9,7 @@ import Network
 import CryptoKit
 import IOKit
 import IOKit.pwr_mgt
+import IOKit.ps
 
 enum SyncScheduleMode: String, CaseIterable, Identifiable {
     case interval
@@ -1151,6 +1152,131 @@ nonisolated final class InstanceLock: @unchecked Sendable {
     }
 
     deinit { release() }
+}
+
+/// Queries IOKit power sources to distinguish desktop Macs (Mac mini / Studio / iMac / Mac Pro —
+/// no internal battery) from laptops, and AC power from battery power.
+nonisolated enum PowerSourceInfo {
+    struct State: Equatable, Sendable {
+        var hasInternalBattery: Bool
+        var isOnBatteryPower: Bool
+        var isDesktopMac: Bool { !hasInternalBattery }
+    }
+
+    static func evaluateDescriptions(_ descriptions: [[String: Any]]) -> State {
+        var hasBattery = false
+        var onBattery = false
+        for desc in descriptions {
+            if (desc[kIOPSTypeKey as String] as? String) == (kIOPSInternalBatteryType as String) {
+                hasBattery = true
+                if (desc[kIOPSPowerSourceStateKey as String] as? String) == (kIOPSBatteryPowerValue as String) {
+                    onBattery = true
+                }
+            }
+        }
+        return State(hasInternalBattery: hasBattery, isOnBatteryPower: onBattery)
+    }
+
+    static func query() -> State {
+        guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let list = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] else {
+            return State(hasInternalBattery: false, isOnBatteryPower: false)
+        }
+        var descriptions: [[String: Any]] = []
+        for ps in list {
+            if let desc = IOPSGetPowerSourceDescription(blob, ps)?.takeUnretainedValue() as? [String: Any] {
+                descriptions.append(desc)
+            }
+        }
+        return evaluateDescriptions(descriptions)
+    }
+}
+
+/// Exempts PhotoSyncer's background scheduler from macOS App Nap while the display is off, and
+/// (when `preventIdleSystemSleep` is enabled on AC/desktop power) holds `PreventUserIdleSystemSleep`
+/// without keeping the monitor awake.
+nonisolated final class IdleSchedulerAssertion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var appNapActivity: NSObjectProtocol?
+    private var appNapPreventsIdleSleep = false
+    private var iopmAssertionID: IOPMAssertionID = IOPMAssertionID(kIOPMNullAssertionID)
+
+    func update(schedulerActive: Bool, preventIdleSystemSleep: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        if !schedulerActive {
+            releaseLocked()
+            return
+        }
+
+        if appNapActivity == nil || appNapPreventsIdleSleep != preventIdleSystemSleep {
+            if let existing = appNapActivity {
+                ProcessInfo.processInfo.endActivity(existing)
+                appNapActivity = nil
+            }
+            let opts: ProcessInfo.ActivityOptions = preventIdleSystemSleep
+                ? [.userInitiatedAllowingIdleSystemSleep, .idleSystemSleepDisabled]
+                : [.userInitiatedAllowingIdleSystemSleep]
+            appNapActivity = ProcessInfo.processInfo.beginActivity(
+                options: opts,
+                reason: "PhotoSyncer background sync scheduler"
+            )
+            appNapPreventsIdleSleep = preventIdleSystemSleep
+        }
+
+        if preventIdleSystemSleep {
+            if iopmAssertionID == IOPMAssertionID(kIOPMNullAssertionID) {
+                var id = IOPMAssertionID(kIOPMNullAssertionID)
+                let kr = IOPMAssertionCreateWithName(
+                    "PreventUserIdleSystemSleep" as CFString,
+                    IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                    "PhotoSyncer keeping Mac awake for scheduled photo syncs (display may sleep)" as CFString,
+                    &id
+                )
+                if kr == kIOReturnSuccess {
+                    iopmAssertionID = id
+                }
+            }
+        } else if iopmAssertionID != IOPMAssertionID(kIOPMNullAssertionID) {
+            _ = IOPMAssertionRelease(iopmAssertionID)
+            iopmAssertionID = IOPMAssertionID(kIOPMNullAssertionID)
+        }
+    }
+
+    var isAppNapExempt: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return appNapActivity != nil
+    }
+
+    var isPreventingIdleSystemSleep: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return iopmAssertionID != IOPMAssertionID(kIOPMNullAssertionID)
+    }
+
+    func releaseAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        releaseLocked()
+    }
+
+    private func releaseLocked() {
+        if let existing = appNapActivity {
+            ProcessInfo.processInfo.endActivity(existing)
+            appNapActivity = nil
+        }
+        appNapPreventsIdleSleep = false
+        if iopmAssertionID != IOPMAssertionID(kIOPMNullAssertionID) {
+            _ = IOPMAssertionRelease(iopmAssertionID)
+            iopmAssertionID = IOPMAssertionID(kIOPMNullAssertionID)
+        }
+    }
+
+    deinit {
+        releaseAll()
+    }
 }
 
 /// Holds both `NetworkClientActive` (required to keep macOS awake across RTC timer / Dark Wake sessions)

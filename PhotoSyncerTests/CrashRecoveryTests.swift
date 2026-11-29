@@ -858,4 +858,47 @@ struct CrashRecoveryTests {
         )
         #expect(!state.isActive)
     }
+
+    @Test func desktopPowerSourceDetectionAndIdleSchedulerAssertion() {
+        // Mac mini / Studio / iMac (no internal battery, even if a UPS is attached)
+        let macMini = PowerSourceInfo.evaluateDescriptions([])
+        #expect(macMini.isDesktopMac == true)
+        #expect(macMini.isOnBatteryPower == false)
+
+        let macMiniOnUPS = PowerSourceInfo.evaluateDescriptions([
+            ["Type": "UPS", "Power Source State": "AC Power"]
+        ])
+        #expect(macMiniOnUPS.isDesktopMac == true)
+        #expect(macMiniOnUPS.isOnBatteryPower == false)
+
+        // MacBook plugged into AC vs running on battery
+        let macBookAC = PowerSourceInfo.evaluateDescriptions([
+            ["Type": "InternalBattery", "Power Source State": "AC Power"]
+        ])
+        #expect(macBookAC.isDesktopMac == false)
+        #expect(macBookAC.isOnBatteryPower == false)
+
+        let macBookBatt = PowerSourceInfo.evaluateDescriptions([
+            ["Type": "InternalBattery", "Power Source State": "Battery Power"]
+        ])
+        #expect(macBookBatt.isDesktopMac == false)
+        #expect(macBookBatt.isOnBatteryPower == true)
+
+        // Live IOKit + App Nap idle scheduler assertion lifecycle
+        let idle = IdleSchedulerAssertion()
+        #expect(!idle.isAppNapExempt)
+        #expect(!idle.isPreventingIdleSystemSleep)
+
+        idle.update(schedulerActive: true, preventIdleSystemSleep: true)
+        #expect(idle.isAppNapExempt)
+        #expect(idle.isPreventingIdleSystemSleep)
+
+        idle.update(schedulerActive: true, preventIdleSystemSleep: false)
+        #expect(idle.isAppNapExempt)
+        #expect(!idle.isPreventingIdleSystemSleep)
+
+        idle.releaseAll()
+        #expect(!idle.isAppNapExempt)
+        #expect(!idle.isPreventingIdleSystemSleep)
+    }
 }

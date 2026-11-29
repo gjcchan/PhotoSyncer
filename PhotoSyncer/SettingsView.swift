@@ -176,6 +176,14 @@ private struct GeneralTab: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                Toggle("Keep Mac awake while idle so scheduled syncs can run", isOn: $syncer.preventIdleSleep)
+                Text(syncer.isDesktopMac
+                     ? "Recommended on Mac mini and desktop Macs: lets your monitor sleep normally while preventing macOS from putting the Mac to sleep between periodic checks."
+                     : "Prevents macOS from sleeping while plugged into power (your display still sleeps normally). Ignored on battery power.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("iCloud originals") {

@@ -123,7 +123,10 @@ final class SyncEngine: ObservableObject {
     @Published var lastError: String?
     @Published var lastSync: Date? { didSet { defaults.set(lastSync, forKey: "lastSync") } }
     @Published var destinations: [Destination] {
-        didSet { saveDestinations() }
+        didSet {
+            saveDestinations()
+            refreshIdlePowerState()
+        }
     }
     @Published var destStatus: [String: String] = [:]          // destination key -> human readable state
     @Published var savePreviews: Bool {
@@ -150,7 +153,10 @@ final class SyncEngine: ObservableObject {
         }
     }
     @Published var isPaused: Bool {
-        didSet { defaults.set(isPaused, forKey: "paused") }
+        didSet {
+            defaults.set(isPaused, forKey: "paused")
+            refreshIdlePowerState()
+        }
     }
     @Published var waitingForDestination = false
     @Published var duplicatesFound = 0
@@ -196,6 +202,17 @@ final class SyncEngine: ObservableObject {
         didSet {
             guard dailyCatchUpIfMissed != oldValue else { return }
             defaults.set(dailyCatchUpIfMissed, forKey: "dailyCatchUpIfMissed")
+        }
+    }
+    let isDesktopMac: Bool
+    @Published var preventIdleSleep: Bool {
+        didSet {
+            guard preventIdleSleep != oldValue else { return }
+            defaults.set(preventIdleSleep, forKey: "preventIdleSleep")
+            refreshIdlePowerState()
+            if preventIdleSleep {
+                Task { [weak self] in await self?.tick() }
+            }
         }
     }
     @Published var deleteStyle: DeleteStyle {
@@ -294,7 +311,9 @@ final class SyncEngine: ObservableObject {
     private var isTerminating = false                    // app quit / logout / OS restart in progress
     private var isTicking = false                        // prevents overlapping async reachability probes
     private var scrubOffsets: [String: Int] = [:]        // per-destination rolling checksum scrub cursor
-    private var schedulerTask: Task<Void, Never>?
+    private var schedulerTimer: DispatchSourceTimer?
+    private let idleAssertion = IdleSchedulerAssertion()
+    private var powerSourceRunLoopSource: CFRunLoopSource?
     let cloudClock = CloudCountdown()
     let autoConfirm = DeleteAutoConfirmController()
     let wakeScheduler = SystemWakeScheduler()
@@ -433,6 +452,13 @@ final class SyncEngine: ObservableObject {
         } else {
             dailyCatchUpIfMissed = true
         }
+        let initialPower = PowerSourceInfo.query()
+        isDesktopMac = initialPower.isDesktopMac
+        if defaults.object(forKey: "preventIdleSleep") != nil {
+            preventIdleSleep = defaults.bool(forKey: "preventIdleSleep")
+        } else {
+            preventIdleSleep = initialPower.isDesktopMac    // default ON for Mac mini / desktop Macs
+        }
         deleteAfterSync = defaults.bool(forKey: "deleteAfterSync")
         let style = DeleteStyle(rawValue: defaults.string(forKey: "deleteStyle") ?? "") ?? .justSynced
         let savedBudget = defaults.integer(forKey: "budgetGB")
@@ -499,6 +525,9 @@ final class SyncEngine: ObservableObject {
             nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.systemDidWake() }
             },
+            nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.screensDidWake() }
+            },
             nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] n in
                 let vol = n.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL
                 MainActor.assumeIsolated { self?.volumeEvent(mounted: true, volume: vol) }
@@ -551,7 +580,50 @@ final class SyncEngine: ObservableObject {
     }
 
     // MARK: Scheduling
+    private func refreshIdlePowerState() {
+        let activeScheduler = !isTerminating && !isPaused && !enabledDestinations.isEmpty
+        let power = PowerSourceInfo.query()
+        let holdIdleSleep = activeScheduler && preventIdleSleep && !power.isOnBatteryPower
+        idleAssertion.update(schedulerActive: activeScheduler, preventIdleSystemSleep: holdIdleSleep)
+    }
+
+    private func installPowerSourceObserver() {
+        guard powerSourceRunLoopSource == nil else { return }
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let callback: IOPowerSourceCallbackType = { context in
+            guard let context else { return }
+            let rawBits = UInt(bitPattern: context)
+            DispatchQueue.main.async {
+                guard let ptr = UnsafeMutableRawPointer(bitPattern: rawBits) else { return }
+                let engine = Unmanaged<SyncEngine>.fromOpaque(ptr).takeUnretainedValue()
+                engine.handlePowerSourceChange()
+            }
+        }
+        if let rls = IOPSNotificationCreateRunLoopSource(callback, selfPtr)?.takeRetainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), rls, .commonModes)
+            powerSourceRunLoopSource = rls
+        }
+    }
+
+    private func removePowerSourceObserver() {
+        if let rls = powerSourceRunLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), rls, .commonModes)
+            powerSourceRunLoopSource = nil
+        }
+    }
+
+    private func handlePowerSourceChange() {
+        guard !isTerminating else { return }
+        refreshIdlePowerState()
+        if deferredReason?.contains("Low Power Mode") == true && !PowerSourceInfo.query().isOnBatteryPower {
+            deferredReason = nil
+        }
+        Task { [weak self] in await self?.tick() }
+    }
+
     private func startScheduler() {
+        refreshIdlePowerState()
+        installPowerSourceObserver()
         let initialKeep = isSyncing
             ? Set(enabledDestinations.filter { $0.kind == .smb }.map(\.key))
             : Set<String>()
@@ -559,12 +631,18 @@ final class SyncEngine: ObservableObject {
             await SMBBackend.cleanupOrphanedMounts(keeping: initialKeep)
             await SMBBackend.cleanupStaleBrowseMounts()
         }
-        schedulerTask = Task { [weak self] in
-            while !Task.isCancelled {
+        schedulerTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        // Wall-clock deadline (`CLOCK_REALTIME`) continues advancing across display off / sleep
+        // and, combined with `IdleSchedulerAssertion`'s App Nap exemption, fires reliably on headless/idle Macs.
+        timer.schedule(wallDeadline: .now(), repeating: .seconds(30), leeway: .seconds(5))
+        timer.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
                 await self?.tick()
-                try? await Task.sleep(for: .seconds(60))
             }
         }
+        timer.resume()
+        schedulerTimer = timer
     }
 
     private func tick() async {
@@ -604,7 +682,11 @@ final class SyncEngine: ObservableObject {
         if shouldAutoProcessDeletions, now >= deleteRetryAt { due = true }
         guard due, now >= runBackoffUntil else { return }
 
-        if ProcessInfo.processInfo.isLowPowerModeEnabled { deferredReason = "Waiting (Low Power Mode)"; return }
+        // Only defer for Low Power Mode when draining an internal laptop battery (never on a Mac mini or AC power).
+        if ProcessInfo.processInfo.isLowPowerModeEnabled && PowerSourceInfo.query().isOnBatteryPower {
+            deferredReason = "Waiting (Low Power Mode on battery)"
+            return
+        }
         if let reason = network.blockReason { deferredReason = reason; return }
         deferredReason = nil
         startSync()
@@ -638,7 +720,10 @@ final class SyncEngine: ObservableObject {
 
     func flushForTermination() {
         isTerminating = true
-        schedulerTask?.cancel()
+        schedulerTimer?.cancel()
+        schedulerTimer = nil
+        removePowerSourceObserver()
+        idleAssertion.releaseAll()
         clockTask?.cancel()
         wakeSettleTask?.cancel()
         wakeSettleTask = nil
@@ -652,7 +737,10 @@ final class SyncEngine: ObservableObject {
     /// (disconnecting SFTP and unmounting private SMB shares) within a short bounded deadline.
     func prepareForTermination() async {
         isTerminating = true
-        schedulerTask?.cancel()
+        schedulerTimer?.cancel()
+        schedulerTimer = nil
+        removePowerSourceObserver()
+        idleAssertion.releaseAll()
         clockTask?.cancel()
         wakeSettleTask?.cancel()
         wakeSettleTask = nil
@@ -716,6 +804,10 @@ final class SyncEngine: ObservableObject {
     }
 
     private func systemDidWake() {
+        // Clear `sleepPause` immediately on wake (relying on `wakeSettleUntil` for the 30 s drive/network
+        // settle window) so a brief or overlapping wake can never leave `sleepPause` stuck `true`.
+        sleepPause = false
+        refreshIdlePowerState()
         wakeSettleTask?.cancel()
         wakeAssertion?.release()
         // Hold NetworkClientActive immediately so an RTC timer / Dark Wake does not go back to sleep
@@ -737,8 +829,7 @@ final class SyncEngine: ObservableObject {
                 }
             }
             try? await Task.sleep(for: .seconds(31))
-            guard let self, !Task.isCancelled, !self.isTerminating else { return }
-            self.sleepPause = false
+            guard let self, !Task.isCancelled, !self.isTerminating, !self.sleepPause else { return }
             self.runBackoffUntil = .distantPast        // a pre-sleep backoff no longer applies
             await self.tick()
 
@@ -769,6 +860,12 @@ final class SyncEngine: ObservableObject {
                 await self.tick()
             }
         }
+    }
+
+    private func screensDidWake() {
+        sleepPause = false
+        refreshIdlePowerState()
+        Task { [weak self] in await self?.tick() }
     }
 
     private func volumeEvent(mounted: Bool, volume: URL?) {
