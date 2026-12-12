@@ -375,6 +375,21 @@ final class SyncedStore {
         ledger.entries[id]?.modifiedAt = .distantPast
     }
 
+    /// True for verified non-legacy entries synced before `.xmp` / `.aae` sidecar export existed:
+    /// they receive a lightweight sidecar backfill pass without re-downloading originals.
+    func needsSidecarBackfill(_ id: String) -> Bool {
+        guard let e = ledger.entries[id], e.verified, e.legacy != true, !e.parts.isEmpty else { return false }
+        return !e.parts.contains(where: { $0.type == XMPSidecar.partType })
+    }
+
+    /// True if any asset other than `assetID` still references `hash` (guards shared sidecar bytes
+    /// such as identical `.aae` edit presets against premature deletion when one photo is re-edited).
+    func isHashReferencedByOtherEntry(_ hash: String, excluding assetID: String) -> Bool {
+        ledger.entries.contains { id, entry in
+            id != assetID && entry.parts.contains { $0.hash == hash }
+        }
+    }
+
     /// Is every part of this asset present at `dest`? (Legacy entries count as done everywhere.)
     func isComplete(_ id: String, dest: String) -> Bool {
         guard let e = ledger.entries[id] else { return false }

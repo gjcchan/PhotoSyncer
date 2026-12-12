@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 nonisolated struct RemoteFile: Sendable {
     var name: String
@@ -70,22 +71,70 @@ nonisolated final class FolderBackend: DestinationBackend, @unchecked Sendable {
         return (try? await BlockingIO.run(timeout: 15) { try Self.validate(url: target) }) != nil
     }
 
+    private static func childURL(under root: URL, relativePath: String) throws -> URL {
+        let parts = relativePath.split(separator: "/").map(String.init)
+        guard !parts.isEmpty, !parts.contains(where: { $0 == "." || $0 == ".." }) else {
+            throw SyncError.message("Invalid destination path “\(relativePath)”.")
+        }
+        return parts.reduce(root) { $0.appendingPathComponent($1) }
+    }
+
+    private static func directoryURL(under root: URL, relativeDir: String) throws -> URL {
+        guard !relativeDir.isEmpty else { return root }
+        let parts = relativeDir.split(separator: "/").map(String.init)
+        guard !parts.contains(where: { $0 == "." || $0 == ".." }) else {
+            throw SyncError.message("Invalid destination folder “\(relativeDir)”.")
+        }
+        return parts.reduce(root) { $0.appendingPathComponent($1, isDirectory: true) }
+    }
+
+    private static func walkFiles(in dir: URL, relativePrefix: String, out: inout [RemoteFile]) throws {
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
+        for u in urls {
+            let name = u.lastPathComponent
+            if name == "@eaDir" || name == "#recycle" { continue }
+            let v = try? u.resourceValues(forKeys: Set(keys))
+            if v?.isSymbolicLink == true { continue }
+            let rel = relativePrefix.isEmpty ? name : "\(relativePrefix)/\(name)"
+            if v?.isDirectory == true {
+                try walkFiles(in: u, relativePrefix: rel, out: &out)
+            } else if v?.isRegularFile == true {
+                out.append(RemoteFile(name: rel, size: UInt64(v?.fileSize ?? 0)))
+            }
+        }
+    }
+
+    private static func walkCleanup(in dir: URL, isRoot: Bool) {
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir, includingPropertiesForKeys: keys, options: []) else { return }
+        for u in urls {
+            let name = u.lastPathComponent
+            if name == "@eaDir" || name == "#recycle" { continue }
+            if (isRoot && name.hasPrefix(".photosyncer-export-")) || (name.hasPrefix(".") && name.hasSuffix(".partial")) {
+                try? FileManager.default.removeItem(at: u)
+                continue
+            }
+            if name.hasPrefix(".") { continue }
+            let v = try? u.resourceValues(forKeys: Set(keys))
+            if v?.isSymbolicLink != true && v?.isDirectory == true {
+                walkCleanup(in: u, isRoot: false)
+            }
+        }
+    }
+
     func list() async throws -> [RemoteFile] {
         let target = url
         return try await BlockingIO.run(timeout: 300, timeoutMessage: "Listing the destination folder timed out") {
-            let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
-            let urls: [URL]
+            var out: [RemoteFile] = []
             do {
-                urls = try FileManager.default.contentsOfDirectory(
-                    at: target, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
+                try Self.walkFiles(in: target, relativePrefix: "", out: &out)
             } catch {
                 throw SyncError.destinationUnavailable("Cannot read the folder: \(error.localizedDescription)")
             }
-            return urls.compactMap { u in
-                let v = try? u.resourceValues(forKeys: Set(keys))
-                guard v?.isRegularFile == true else { return nil }
-                return RemoteFile(name: u.lastPathComponent, size: UInt64(v?.fileSize ?? 0))
-            }
+            return out
         }
     }
 
@@ -102,10 +151,16 @@ nonisolated final class FolderBackend: DestinationBackend, @unchecked Sendable {
     }
 
     func upload(local: URL, as name: String, size: UInt64, hash: String, date: Date?) async throws {
-        let dir = url
+        let (relDir, leafName) = FileNames.splitRelativePath(name)
+        let targetDir = try Self.directoryURL(under: url, relativeDir: relDir)
+        if !relDir.isEmpty {
+            try await Task.detached {
+                try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+            }.value
+        }
         let token = UUID().uuidString.prefix(8)
-        let partial = dir.appendingPathComponent(".\(name).\(token).partial")
-        let final = dir.appendingPathComponent(name)
+        let partial = targetDir.appendingPathComponent(".\(leafName).\(token).partial")
+        let final = targetDir.appendingPathComponent(leafName)
         var renamed = false
         defer {
             if !renamed {
@@ -117,11 +172,12 @@ nonisolated final class FolderBackend: DestinationBackend, @unchecked Sendable {
         do {
             try await Task.detached {
                 let fm = FileManager.default
-                if let date {
-                    // Some NAS filesystems refuse this; the file itself is fine.
-                    try? fm.setAttributes([.creationDate: date, .modificationDate: date], ofItemAtPath: partial.path)
-                }
                 try fm.moveItem(at: partial, to: final)
+                if let date {
+                    // Apply after rename and set modification/creation separately so NAS/SMB servers
+                    // that reject birthtime writes never abort setting the modification date.
+                    FileTimestamps.apply(creationDate: date, modificationDate: date, to: final)
+                }
             }.value
             renamed = true
         } catch {
@@ -130,6 +186,11 @@ nonisolated final class FolderBackend: DestinationBackend, @unchecked Sendable {
                 || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(EEXIST))
                 || ((ns.userInfo[NSUnderlyingErrorKey] as? NSError).map { $0.domain == NSPOSIXErrorDomain && $0.code == Int(EEXIST) } ?? false)
             if isExist, (try? await FileHash.sha256(of: final, noCache: true)) == hash {
+                if let date {
+                    await Task.detached {
+                        FileTimestamps.apply(creationDate: date, modificationDate: date, to: final)
+                    }.value
+                }
                 return
             }
             throw error
@@ -137,18 +198,21 @@ nonisolated final class FolderBackend: DestinationBackend, @unchecked Sendable {
     }
 
     func download(name: String, to local: URL) async throws -> Date? {
-        let src = url.appendingPathComponent(name)
+        let src = try Self.childURL(under: url, relativePath: name)
         try? FileManager.default.removeItem(at: local)
         try FileManager.default.copyItem(at: src, to: local)
-        return (try? src.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        let vals = try? src.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+        return FileTimestamps.preferredCaptureDate(creation: vals?.creationDate, modification: vals?.contentModificationDate)
     }
 
     func hash(of name: String, noCache: Bool) async throws -> String {
-        try await FileHash.sha256(of: url.appendingPathComponent(name), noCache: noCache)
+        let target = try Self.childURL(under: url, relativePath: name)
+        return try await FileHash.sha256(of: target, noCache: noCache)
     }
 
     func delete(name: String) async throws {
-        try FileManager.default.removeItem(at: url.appendingPathComponent(name))
+        let target = try Self.childURL(under: url, relativePath: name)
+        try FileManager.default.removeItem(at: target)
     }
 
     func readCanary() async throws -> String? {
@@ -189,10 +253,10 @@ nonisolated final class FolderBackend: DestinationBackend, @unchecked Sendable {
     }
 
     func cleanup() async {
-        let items = (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []
-        for n in items where n.hasPrefix(".photosyncer-export-") || (n.hasPrefix(".") && n.hasSuffix(".partial")) {
-            try? FileManager.default.removeItem(at: url.appendingPathComponent(n))
-        }
+        let target = url
+        await Task.detached(priority: .utility) {
+            Self.walkCleanup(in: target, isRoot: true)
+        }.value
     }
 
     func close() async {
@@ -648,5 +712,57 @@ nonisolated enum SFTPRemoteHash {
             appendUnique("/volume1" + first)
         }
         return out
+    }
+}
+
+/// Applies file creation and modification timestamps reliably across APFS, HFS+, exFAT, SMB/NAS, and SFTP.
+nonisolated enum FileTimestamps {
+    /// Applies modification and creation timestamps in separate syscalls so SMB/NAS filesystems that
+    /// reject birthtime (`ATTR_CMN_CRTIME`) still record `modificationDate` cleanly.
+    static func apply(creationDate: Date?, modificationDate: Date?, to url: URL) {
+        let path = url.path
+        let fm = FileManager.default
+
+        if let mod = modificationDate {
+            do {
+                try fm.setAttributes([.modificationDate: mod], ofItemAtPath: path)
+            } catch {
+                let ts = makeTimespec(from: mod)
+                var times: [Darwin.timespec] = [ts, ts]
+                _ = utimensat(AT_FDCWD, path, &times, 0)
+            }
+        }
+
+        if let cr = creationDate {
+            try? fm.setAttributes([.creationDate: cr], ofItemAtPath: path)
+        }
+    }
+
+    /// Picks the earlier valid timestamp when mirroring a file from another destination (e.g. if a
+    /// Samba share couldn't write `creationDate` and left it at upload time while `modificationDate`
+    /// holds the true capture date).
+    static func preferredCaptureDate(creation: Date?, modification: Date?) -> Date? {
+        switch (creation, modification) {
+        case let (c?, m?): return min(c, m)
+        case let (c?, nil): return c
+        case let (nil, m?): return m
+        case (nil, nil): return nil
+        }
+    }
+
+    /// SFTP v3 `SSH_FXP_SETSTAT` encodes `atime`/`mtime` as `UInt32` seconds since Unix epoch (1970–2106).
+    /// Returns a safe date within `[1, UInt32.max]` so pre-1970 or corrupt future dates never trap on `UInt32(...)`.
+    static func sftpSafeDate(_ date: Date?) -> Date? {
+        guard let date else { return nil }
+        let sec = date.timeIntervalSince1970
+        guard sec >= 1.0 && sec <= Double(UInt32.max) else { return nil }
+        return Date(timeIntervalSince1970: floor(sec))
+    }
+
+    private static func makeTimespec(from date: Date) -> Darwin.timespec {
+        let interval = date.timeIntervalSince1970
+        let secs = floor(interval)
+        let nsec = Int((interval - secs) * 1_000_000_000)
+        return Darwin.timespec(tv_sec: Int(secs), tv_nsec: max(0, min(nsec, 999_999_999)))
     }
 }

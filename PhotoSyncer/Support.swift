@@ -312,14 +312,18 @@ nonisolated enum ResourceWriter {
         do { try await stream(res, to: url); return "writeData failed; streamed instead (\(failures[0]))" }
         catch { failures.append("requestData: \(ErrorInfo.describe(error))") }
 
-        try? FileManager.default.removeItem(at: url)
-        do {
-            if asset.mediaType == .video { try await videoFile(asset, to: url) }
-            else { try await imageData(asset, to: url) }
-            return "resource APIs failed; used PHImageManager instead (\(failures.joined(separator: " | ")))"
-        } catch {
+        // Only use PHImageManager fallback for primary originals; never write photo/video bytes into
+        // paired Live Photo clips, edited renders, RAW alternates, or .aae adjustment sidecars.
+        if res.type == .photo || res.type == .video {
             try? FileManager.default.removeItem(at: url)
-            failures.append("PHImageManager: \(ErrorInfo.describe(error))")
+            do {
+                if asset.mediaType == .video { try await videoFile(asset, to: url) }
+                else { try await imageData(asset, to: url) }
+                return "resource APIs failed; used PHImageManager instead (\(failures.joined(separator: " | ")))"
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+                failures.append("PHImageManager: \(ErrorInfo.describe(error))")
+            }
         }
         let (inCloud, diag) = await diagnose(res, asset: asset)
         let detail = failures.joined(separator: " | ") + " | " + diag
@@ -1044,6 +1048,7 @@ nonisolated enum VerifiedCopy {
 
 nonisolated enum FileNames {
     static let canaryName = ".photosyncer-id"
+    static let unknownDateFolder = "Unknown Date"
 
     /// Replace characters SMB/NAS and other filesystems reject; trim trailing dots/spaces; cap length.
     static func sanitize(_ name: String) -> String {
@@ -1057,8 +1062,296 @@ nonisolated enum FileNames {
         return base.isEmpty ? "asset" + (ext.isEmpty ? "" : ".\(ext)") : n
     }
 
+    /// Splits a destination-relative POSIX path (`"2026/07/IMG_0019.HEIC"` or `"IMG_0019.HEIC"`)
+    /// into its parent relative directory (`"2026/07"` or `""`) and leaf filename (`"IMG_0019.HEIC"`).
+    static func splitRelativePath(_ relativePath: String) -> (directory: String, fileName: String) {
+        let trimmed = relativePath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let slash = trimmed.lastIndex(of: "/") else {
+            return ("", trimmed)
+        }
+        return (String(trimmed[..<slash]), String(trimmed[trimmed.index(after: slash)...]))
+    }
+
+    /// Formats the `{year}/{month}` subfolder (e.g. `"2026/07"`) for a photo's original capture date,
+    /// falling back to `"Unknown Date"` when the asset has no capture date.
+    static func dateSubfolder(for date: Date?, calendar: Calendar? = nil) -> String {
+        guard let date else { return unknownDateFolder }
+        let cal: Calendar
+        if let calendar {
+            cal = calendar
+        } else {
+            var g = Calendar(identifier: .gregorian)
+            g.timeZone = .current
+            cal = g
+        }
+        let comps = cal.dateComponents([.year, .month], from: date)
+        guard let year = comps.year, let month = comps.month, year > 0, (1...12).contains(month) else {
+            return unknownDateFolder
+        }
+        return String(format: "%04d/%02d", year, month)
+    }
+
+    /// Places a sanitized leaf filename inside its `{year}/{month}` subfolder (`"2026/07/IMG_0019.HEIC"`).
+    static func dateOrganizedPath(fileName: String, captureDate: Date?, calendar: Calendar? = nil) -> String {
+        let cleanLeaf = sanitize(fileName)
+        return "\(dateSubfolder(for: captureDate, calendar: calendar))/\(cleanLeaf)"
+    }
+
+    /// Places a sidecar file (e.g. `.xmp`, `.aae`) in a subfolder named after its file extension
+    /// inside the asset's `{year}/{month}` folder (`"2026/07/aae/IMG_0019.aae"`, `"2026/07/xmp/IMG_0019.xmp"`).
+    static func sidecarOrganizedPath(fileName: String, captureDate: Date?, calendar: Calendar? = nil) -> String {
+        let cleanLeaf = sanitize(fileName)
+        let rawExt = (cleanLeaf as NSString).pathExtension.lowercased()
+        let extScalars = rawExt.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        let extFolder = extScalars.isEmpty ? "sidecars" : String(String.UnicodeScalarView(extScalars))
+        return "\(dateSubfolder(for: captureDate, calendar: calendar))/\(extFolder)/\(cleanLeaf)"
+    }
+
+    /// Builds a hidden sibling path in the same subdirectory (e.g. `"2026/07/.IMG_0019.HEIC.abcd.partial"`).
+    static func siblingDotPath(for relativePath: String, suffix: String) -> String {
+        let (dir, leaf) = splitRelativePath(relativePath)
+        let hidden = ".\(leaf)\(suffix)"
+        return dir.isEmpty ? hidden : "\(dir)/\(hidden)"
+    }
+
+    /// Inserts `suffix` before the leaf filename's extension while preserving any parent `{year}/{month}` directory.
+    static func appendingSuffix(to relativePath: String, suffix: String) -> String {
+        let (dir, leaf) = splitRelativePath(relativePath)
+        let ext = (leaf as NSString).pathExtension
+        let base = (leaf as NSString).deletingPathExtension
+        let updated = ext.isEmpty ? "\(base)\(suffix)" : "\(base)\(suffix).\(ext)"
+        return dir.isEmpty ? updated : "\(dir)/\(updated)"
+    }
+
     /// Unicode-normalized form so NFC/NFD differences between filesystems don't look like missing files.
     static func key(_ name: String) -> String { name.precomposedStringWithCanonicalMapping.lowercased() }
+}
+
+/// Generates deterministic, standards-compliant Adobe/IPTC/EXIF `.xmp` sidecars capturing Apple Photos
+/// library metadata (albums, favorite rating, hidden flag, adjusted capture/modified dates, GPS, media subtypes).
+nonisolated enum XMPSidecar {
+    /// Synthetic `Part.type` recorded in `SyncedStore` for generated `.xmp` sidecars
+    /// (negative so it can never collide with `PHAssetResourceType.rawValue`).
+    static let partType = -100
+
+    struct Metadata: Equatable, Sendable {
+        var assetIdentifier: String
+        var originalFilename: String
+        var mediaType: String
+        var subtypes: [String]
+        var pixelWidth: Int
+        var pixelHeight: Int
+        var duration: TimeInterval
+        var creationDate: Date?
+        var modificationDate: Date?
+        var isFavorite: Bool
+        var isHidden: Bool
+        var albums: [String]
+        var burstIdentifier: String?
+        var latitude: Double?
+        var longitude: Double?
+        var altitude: Double?
+    }
+
+    static func from(asset: PHAsset, originalFilename: String, albums: [String]) -> Metadata {
+        var subtypes: [String] = []
+        let st = asset.mediaSubtypes
+        if st.contains(.photoLive) { subtypes.append("livePhoto") }
+        if st.contains(.photoHDR) { subtypes.append("hdr") }
+        if st.contains(.photoDepthEffect) { subtypes.append("depthEffect") }
+        if st.contains(.photoPanorama) { subtypes.append("panorama") }
+        if st.contains(.photoScreenshot) { subtypes.append("screenshot") }
+        if st.contains(.videoHighFrameRate) { subtypes.append("highFrameRate") }
+        if st.contains(.videoTimelapse) { subtypes.append("timelapse") }
+        if st.contains(.videoCinematic) { subtypes.append("cinematic") }
+        if st.contains(.videoStreamed) { subtypes.append("streamed") }
+
+        var lat: Double?
+        var lon: Double?
+        var alt: Double?
+        if let loc = asset.location, CLLocationCoordinate2DIsValid(loc.coordinate) {
+            lat = loc.coordinate.latitude
+            lon = loc.coordinate.longitude
+            if loc.verticalAccuracy >= 0 {
+                alt = loc.altitude
+            }
+        }
+
+        return Metadata(
+            assetIdentifier: asset.localIdentifier,
+            originalFilename: originalFilename,
+            mediaType: asset.mediaType == .video ? "video" : "photo",
+            subtypes: subtypes,
+            pixelWidth: asset.pixelWidth,
+            pixelHeight: asset.pixelHeight,
+            duration: asset.duration,
+            creationDate: asset.creationDate,
+            modificationDate: asset.modificationDate,
+            isFavorite: asset.isFavorite,
+            isHidden: asset.isHidden,
+            albums: Array(Set(albums.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending },
+            burstIdentifier: asset.burstIdentifier,
+            latitude: lat,
+            longitude: lon,
+            altitude: alt
+        )
+    }
+
+    static func render(_ meta: Metadata, timeZone: TimeZone = .current) -> Data {
+        var attrs: [(String, String)] = [
+            ("rdf:about", ""),
+            ("xmlns:xmp", "http://ns.adobe.com/xap/1.0/"),
+            ("xmlns:dc", "http://purl.org/dc/elements/1.1/"),
+            ("xmlns:exif", "http://ns.adobe.com/exif/1.0/"),
+            ("xmlns:photoshop", "http://ns.adobe.com/photoshop/1.0/"),
+            ("xmlns:lr", "http://ns.adobe.com/lightroom/1.0/"),
+            ("xmlns:photosyncer", "https://photosyncer.app/ns/1.0/"),
+            ("xmp:CreatorTool", "PhotoSyncer"),
+        ]
+
+        if let created = meta.creationDate {
+            let iso = formatISO8601(created, timeZone: timeZone)
+            attrs.append(("xmp:CreateDate", iso))
+            attrs.append(("exif:DateTimeOriginal", iso))
+            attrs.append(("photoshop:DateCreated", iso))
+        }
+        if let modified = meta.modificationDate {
+            attrs.append(("xmp:ModifyDate", formatISO8601(modified, timeZone: timeZone)))
+        }
+        if meta.isFavorite {
+            attrs.append(("xmp:Rating", "5"))
+            attrs.append(("xmp:Label", "Favorite"))
+        }
+        if let lat = meta.latitude, let lon = meta.longitude {
+            attrs.append(("exif:GPSVersionID", "2.3.0.0"))
+            attrs.append(("exif:GPSLatitude", formatXMPGPS(lat, positiveRef: "N", negativeRef: "S")))
+            attrs.append(("exif:GPSLongitude", formatXMPGPS(lon, positiveRef: "E", negativeRef: "W")))
+            if let alt = meta.altitude {
+                let scaled = Int((abs(alt) * 100.0).rounded())
+                attrs.append(("exif:GPSAltitude", "\(scaled)/100"))
+                attrs.append(("exif:GPSAltitudeRef", alt >= 0 ? "0" : "1"))
+            }
+        }
+
+        attrs.append(("photosyncer:AssetIdentifier", meta.assetIdentifier))
+        attrs.append(("photosyncer:OriginalFilename", meta.originalFilename))
+        attrs.append(("photosyncer:MediaType", meta.mediaType))
+        attrs.append(("photosyncer:Favorite", meta.isFavorite ? "true" : "false"))
+        if meta.isHidden {
+            attrs.append(("photosyncer:Hidden", "true"))
+        }
+        if meta.pixelWidth > 0 && meta.pixelHeight > 0 {
+            attrs.append(("photosyncer:PixelWidth", "\(meta.pixelWidth)"))
+            attrs.append(("photosyncer:PixelHeight", "\(meta.pixelHeight)"))
+        }
+        if meta.duration > 0 {
+            attrs.append(("photosyncer:Duration", String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), meta.duration)))
+        }
+        if let burst = meta.burstIdentifier, !burst.isEmpty {
+            attrs.append(("photosyncer:BurstIdentifier", burst))
+        }
+
+        var lines: [String] = [
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"PhotoSyncer\">",
+            "  <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+            "    <rdf:Description",
+        ]
+        for (idx, pair) in attrs.enumerated() {
+            let suffix = idx == attrs.count - 1 ? ">" : ""
+            lines.append("      \(pair.0)=\"\(xmlEscape(pair.1))\"\(suffix)")
+        }
+
+        let sortedAlbums = Array(Set(meta.albums.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        if !sortedAlbums.isEmpty {
+            lines.append("      <dc:subject>")
+            lines.append("        <rdf:Bag>")
+            for album in sortedAlbums {
+                lines.append("          <rdf:li>\(xmlEscape(album))</rdf:li>")
+            }
+            lines.append("        </rdf:Bag>")
+            lines.append("      </dc:subject>")
+
+            lines.append("      <lr:hierarchicalSubject>")
+            lines.append("        <rdf:Bag>")
+            for album in sortedAlbums {
+                lines.append("          <rdf:li>Albums|\(xmlEscape(album))</rdf:li>")
+            }
+            lines.append("        </rdf:Bag>")
+            lines.append("      </lr:hierarchicalSubject>")
+
+            lines.append("      <photosyncer:Albums>")
+            lines.append("        <rdf:Seq>")
+            for album in sortedAlbums {
+                lines.append("          <rdf:li>\(xmlEscape(album))</rdf:li>")
+            }
+            lines.append("        </rdf:Seq>")
+            lines.append("      </photosyncer:Albums>")
+        }
+
+        if !meta.subtypes.isEmpty {
+            lines.append("      <photosyncer:Subtypes>")
+            lines.append("        <rdf:Bag>")
+            for st in meta.subtypes {
+                lines.append("          <rdf:li>\(xmlEscape(st))</rdf:li>")
+            }
+            lines.append("        </rdf:Bag>")
+            lines.append("      </photosyncer:Subtypes>")
+        }
+
+        lines.append("    </rdf:Description>")
+        lines.append("  </rdf:RDF>")
+        lines.append("</x:xmpmeta>")
+        lines.append("")
+        return Data(lines.joined(separator: "\n").utf8)
+    }
+
+    private static func formatISO8601(_ date: Date, timeZone: TimeZone) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.calendar = Calendar(identifier: .gregorian)
+        fmt.timeZone = timeZone
+        fmt.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        let base = fmt.string(from: date)
+        let sec = timeZone.secondsFromGMT(for: date)
+        let sign = sec >= 0 ? "+" : "-"
+        let absSec = abs(sec)
+        let offset = String(format: "%@%02d:%02d", sign, absSec / 3600, (absSec % 3600) / 60)
+        return base + offset
+    }
+
+    /// Formats decimal degrees per ISO 16684 / Adobe XMP `GPSCoordinate` grammar: `DD,MM.mmmmmm[N|S|E|W]`.
+    private static func formatXMPGPS(_ degrees: Double, positiveRef: String, negativeRef: String) -> String {
+        let ref = degrees >= 0 ? positiveRef : negativeRef
+        let totalMicroMinutes = Int((abs(degrees) * 60.0 * 1_000_000.0).rounded())
+        let wholeDeg = totalMicroMinutes / 60_000_000
+        let remMicroMinutes = totalMicroMinutes % 60_000_000
+        let wholeMin = remMicroMinutes / 1_000_000
+        let fracMin = remMicroMinutes % 1_000_000
+        return String(format: "%d,%02d.%06d%@", wholeDeg, wholeMin, fracMin, ref)
+    }
+
+    private static func xmlEscape(_ s: String) -> String {
+        var out = ""
+        out.reserveCapacity(s.count)
+        for scalar in s.unicodeScalars {
+            // Strip illegal XML 1.0 control characters.
+            if scalar.value < 0x20 && scalar.value != 0x09 && scalar.value != 0x0A && scalar.value != 0x0D {
+                continue
+            }
+            switch scalar {
+            case "&": out += "&amp;"
+            case "<": out += "&lt;"
+            case ">": out += "&gt;"
+            case "\"": out += "&quot;"
+            case "'": out += "&apos;"
+            default: out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
 }
 
 /// Lets scheduled (not manual) syncs wait for a good network.

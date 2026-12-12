@@ -6,6 +6,7 @@ import ServiceManagement
 import AppKit
 import ImageIO
 import UniformTypeIdentifiers
+import CryptoKit
 
 /// A destination that is connected for the duration of one sync run.
 private final class DestRuntime {
@@ -113,7 +114,7 @@ final class SyncEngine: ObservableObject {
     static let localReserveBytes: Int64 = 500_000_000        // keep at least 500 MB free on the startup disk
     /// Photos resources we export, in priority order (primary first).
     nonisolated private static let exportOrder: [PHAssetResourceType] =
-        [.photo, .video, .fullSizePhoto, .fullSizeVideo, .alternatePhoto, .pairedVideo, .fullSizePairedVideo]
+        [.photo, .video, .fullSizePhoto, .fullSizeVideo, .alternatePhoto, .pairedVideo, .fullSizePairedVideo, .adjustmentData]
 
     // MARK: Published state
     @Published var isSyncing = false
@@ -334,6 +335,7 @@ final class SyncEngine: ObservableObject {
     private var runBackoffUntil = Date.distantPast
     private var photosFallbackFailures = 0       // circuit breaker for the Photos-app route
     private var previewsSaved = 0                // previews written during the current run
+    private var runAlbumMap: [String: [String]] = [:]  // asset ID -> sorted user album names for `.xmp` sidecars during the current run
     private var deleteRetryAt: Date {
         get { defaults.object(forKey: "deleteRetryAt") as? Date ?? .distantPast }
         set { defaults.set(newValue, forKey: "deleteRetryAt") }
@@ -2028,10 +2030,13 @@ final class SyncEngine: ObservableObject {
 
         // 4. Scan the library off the main thread.
         phase = "Checking for new photos…"
-        let known = store.completeIDs(for: rts.filter { !$0.unavailable }.map(\.key))
+        let liveDestKeys = rts.filter { !$0.unavailable }.map(\.key)
+        let known = store.completeIDs(for: liveDestKeys).filter { !store.needsSidecarBackfill($0) }
         let modDates = store.syncedModifiedDates
         let skip = includeBackedOff ? store.parkedIDs : store.backedOffIDs()      // parked items only ever retry manually
         let scan = await Task.detached { Self.scanLibrary(known: known, modifiedDates: modDates, skip: skip) }.value
+        runAlbumMap = scan.pending.isEmpty ? [:] : await Task.detached { Self.buildAlbumMap() }.value
+        defer { runAlbumMap.removeAll(keepingCapacity: false) }
         store.pruneFailures(keeping: scan.live)
         phase = nil
         total = scan.pending.count
@@ -2091,7 +2096,10 @@ final class SyncEngine: ObservableObject {
                         }
                         let id = list[nextIndex]
                         let asset = assetForIndex(nextIndex)
-                        let estBytes = asset.map(Self.estimatedBytes) ?? 50_000_000
+                        let sidecarBackfillOnly = store.needsSidecarBackfill(id)
+                            && store.isComplete(id, dests: liveDestKeys)
+                            && !(asset.map { store.needsEditRefresh(id, modifiedAt: $0.modificationDate) } ?? false)
+                        let estBytes = sidecarBackfillOnly ? Int64(131_072) : (asset.map(Self.estimatedBytes) ?? 50_000_000)
                         nextIndex += 1
                         inFlightTasks += 1
 
@@ -2120,7 +2128,9 @@ final class SyncEngine: ObservableObject {
                         attempted.insert(finishedID)
                         completedSinceCheckpoint += 1
                         switch outcome {
-                        case .synced: syncedCount += 1; syncedIDs.append(finishedID)
+                        case .synced(let newlySynced):
+                            syncedCount += 1
+                            if newlySynced { syncedIDs.append(finishedID) }
                         case .failed: failedThisRun += 1
                         case .waitingForCloud: cloudThisRun += 1
                         case .vanished: break
@@ -2240,6 +2250,23 @@ final class SyncEngine: ObservableObject {
             ids.append(a.localIdentifier)
         }
         return ids
+    }
+
+    nonisolated private static func buildAlbumMap() -> [String: [String]] {
+        var map: [String: [String]] = [:]
+        let collections = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+        collections.enumerateObjects { album, _, _ in
+            guard let rawTitle = album.localizedTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawTitle.isEmpty else { return }
+            let assets = PHAsset.fetchAssets(in: album, options: nil)
+            assets.enumerateObjects { asset, _, _ in
+                map[asset.localIdentifier, default: []].append(rawTitle)
+            }
+        }
+        for (id, titles) in map {
+            map[id] = Array(Set(titles)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        }
+        return map
     }
 
     nonisolated private static func scanLibrary(known: Set<String>, modifiedDates: [String: Date], skip: Set<String>)
@@ -2468,8 +2495,16 @@ final class SyncEngine: ObservableObject {
         guard try await FileHash.sha256(of: staged) == hash else {
             throw SyncError.message("\(name) in \(src.name) no longer matches its checksum (corrupted or modified)")
         }
+        let targetPath: String
+        if name.contains("/") {
+            targetPath = name
+        } else if let date {
+            targetPath = FileNames.dateOrganizedPath(fileName: name, captureDate: date)
+        } else {
+            targetPath = name
+        }
         let resolved = try await resolveAndReserveTargetName(
-            name, stamp: Int(date?.timeIntervalSince1970 ?? 0),
+            targetPath, stamp: Int(date?.timeIntervalSince1970 ?? 0),
             size: size, hash: hash, in: dst)
         if !resolved.alreadyPresent {
             do {
@@ -2491,18 +2526,19 @@ final class SyncEngine: ObservableObject {
             || (e.domain == NSPOSIXErrorDomain && e.code == Int(ENOSPC))
     }
 
-    /// Up to 3 attempts (2s, 4s backoff). Only destinations still missing the asset (or needing an edit refresh) are retried.
+    /// Up to 3 attempts (2s, 4s backoff). Only destinations still missing the asset (or needing an edit/sidecar refresh) are retried.
     private func exportWithRetry(id: String, asset: PHAsset, tracker: AttemptTracker) async throws {
         var lastErr: Error = SyncError.message("Unknown error")
         for attempt in 1...3 {
             try pauseCheck()
             let editRefresh = store.needsEditRefresh(id, modifiedAt: asset.modificationDate)
-            let targets = active.filter { !$0.unavailable && (editRefresh || !store.isComplete(id, dest: $0.key)) }
+            let sidecarBackfill = store.needsSidecarBackfill(id)
+            let targets = active.filter { !$0.unavailable && (editRefresh || sidecarBackfill || !store.isComplete(id, dest: $0.key)) }
             if targets.isEmpty {
                 if store.entry(id) != nil { return }                           // finished on every reachable destination
                 throw SyncError.destinationUnavailable("All destinations became unavailable")
             }
-            do { try await export(id: id, asset: asset, targets: targets, tracker: tracker); return }
+            do { try await export(id: id, asset: asset, targets: targets, editRefresh: editRefresh, tracker: tracker); return }
             catch SyncError.paused { throw SyncError.paused }
             catch SyncError.diskFull { throw SyncError.diskFull }
             catch SyncError.localDiskFull { throw SyncError.localDiskFull }
@@ -2529,9 +2565,10 @@ final class SyncEngine: ObservableObject {
     }
 
     /// Exports every media resource of the asset (original, edited render, RAW/JPEG pair,
-    /// Live Photo video) to every target destination so nothing is lost if the asset is later
-    /// deleted from iCloud. Each resource is downloaded and hashed ONCE, then placed on each target.
-    private func export(id: String, asset: PHAsset, targets: [DestRuntime], tracker: AttemptTracker) async throws {
+    /// Live Photo video, `.aae` adjustments) plus a deterministic `.xmp` sidecar to every target
+    /// destination so nothing is lost if the asset is later deleted from iCloud. Each resource is
+    /// downloaded and hashed ONCE, then placed on each target.
+    private func export(id: String, asset: PHAsset, targets: [DestRuntime], editRefresh: Bool, tracker: AttemptTracker) async throws {
         let plan = Self.exportPlan(PHAssetResource.assetResources(for: asset))
         guard let primary = plan.first else { throw SyncError.message("No exportable resource") }
         // Never treat an edited render as the original: the original resource must exist.
@@ -2540,28 +2577,70 @@ final class SyncEngine: ObservableObject {
             throw SyncError.message("No original resource available (only \(primary.type.rawValue) found); will retry")
         }
         let hasEdits = plan.contains { $0.type == .fullSizePhoto || $0.type == .fullSizeVideo }
+        let existingEntry = store.entry(id)
+        let xmpData = XMPSidecar.render(
+            XMPSidecar.from(asset: asset, originalFilename: primary.originalFilename, albums: runAlbumMap[id] ?? [])
+        )
+        let xmpHash = SHA256.hash(data: xmpData).map { String(format: "%02x", $0) }.joined()
+        let xmpSize = UInt64(xmpData.count)
+        let xmpPart = Part(hash: xmpHash, type: XMPSidecar.partType, size: xmpSize)
+        let xmpUpToDateOnAllTargets: Bool = {
+            guard let existing = existingEntry,
+                  existing.parts.contains(where: { $0.type == XMPSidecar.partType && $0.hash == xmpHash }) else {
+                return false
+            }
+            return targets.allSatisfy { rt in
+                guard let placed = store.placement(rt.key, hash: xmpHash) else { return false }
+                return rt.names.contains(FileNames.key(placed))
+            }
+        }()
 
-        // Metadata-only modificationDate bump (e.g. Favorited or album change) on an unedited item:
+        // Metadata-only modificationDate bump where neither media parts nor XMP metadata changed:
         // update the recorded timestamp without re-downloading originals from iCloud.
-        if let existing = store.entry(id), existing.verified, !hasEdits,
-           Set(plan.map { $0.type.rawValue }) == Set(existing.parts.map(\.type)),
+        if let existing = existingEntry, existing.verified, !hasEdits, xmpUpToDateOnAllTargets,
+           Set(plan.map { $0.type.rawValue }).isSubset(of: Set(existing.parts.map(\.type))),
            targets.allSatisfy({ store.isComplete(id, dest: $0.key) }) {
             store.updateModifiedAt(id: id, modifiedAt: asset.modificationDate)
             return
         }
 
-        if hasEdits { log.info("\(primary.originalFilename) has edits: saving the original plus an '-edited' copy") }
-
         // Photos IDs can change (library restore, new Mac). If this exact item is already at every
         // target, skip the download – but never auto-delete it, since it isn't hash-verified.
         let fp = Self.fingerprint(asset, primary)
-        if !hasEdits, let parts = store.fingerprint(fp), targets.allSatisfy({ store.hasAll(parts, dest: $0.key) }) {
+        if existingEntry == nil, !hasEdits, let parts = store.fingerprint(fp), targets.allSatisfy({ store.hasAll(parts, dest: $0.key) }) {
             recordDuplicate("Duplicate skipped: \(primary.originalFilename) is already in the destination(s) (Photos ID changed)")
             store.recordSynced(id: id, entry: Entry(parts: parts, verified: false, modifiedAt: asset.modificationDate), fingerprint: nil)
             return
         }
 
-        let estimated = Self.estimatedBytes(asset)
+        func reusableExistingPart(for res: PHAssetResource, on dests: [DestRuntime]) -> Part? {
+            let isImmutableOriginal = (res.type == .photo || res.type == .video
+                || res.type == .alternatePhoto || res.type == .pairedVideo)
+            let isUnchangedEditedRender = !editRefresh && (res.type == .fullSizePhoto || res.type == .fullSizeVideo)
+            guard isImmutableOriginal || isUnchangedEditedRender,
+                  let existing = existingEntry, existing.verified,
+                  let prevPart = existing.parts.first(where: { $0.type == res.type.rawValue }),
+                  dests.allSatisfy({ rt in
+                      guard let placedName = store.placement(rt.key, hash: prevPart.hash) else { return false }
+                      return rt.names.contains(FileNames.key(placedName))
+                  }) else {
+                return nil
+            }
+            return prevPart
+        }
+
+        let needsEditResourceExport = hasEdits && plan.contains {
+            ($0.type == .fullSizePhoto || $0.type == .fullSizeVideo || $0.type == .adjustmentData)
+                && reusableExistingPart(for: $0, on: targets) == nil
+        }
+        if needsEditResourceExport {
+            log.info("\(primary.originalFilename) has edits: saving the original, '-edited' copy, and .aae adjustments")
+        }
+
+        let needsMediaDownload = plan.contains { res in
+            res.type != .adjustmentData && reusableExistingPart(for: res, on: targets) == nil
+        }
+        let estimated: Int64 = needsMediaDownload ? Self.estimatedBytes(asset) : Int64(max(xmpSize + 65_536, 131_072))
         try reserveLocalSpace(needed: estimated)
         defer { releaseLocalSpace(needed: estimated) }
 
@@ -2587,19 +2666,13 @@ final class SyncEngine: ObservableObject {
 
         let exportFolder = active.first(where: { !$0.unavailable && $0.backend.localRoot != nil })?.backend.localRoot
         let base = (primary.originalFilename as NSString).deletingPathExtension
+        let captureDate = asset.creationDate ?? asset.modificationDate
         var parts: [Part] = []
         for (i, res) in plan.enumerated() {
             try pauseCheck()
-            // Immutable original parts already placed on every target need not be re-downloaded when syncing new edits.
-            let isImmutableOriginal = (res.type == .photo || res.type == .video
-                || res.type == .alternatePhoto || res.type == .pairedVideo)
-            if isImmutableOriginal,
-               let existing = store.entry(id), existing.verified,
-               let prevPart = existing.parts.first(where: { $0.type == res.type.rawValue }),
-               remaining.allSatisfy({ rt in
-                   guard let placedName = store.placement(rt.key, hash: prevPart.hash) else { return false }
-                   return rt.names.contains(FileNames.key(placedName))
-               }) {
+            // Unchanged originals (and unchanged edited renders during sidecar-only backfill) already placed
+            // on every target need not be re-downloaded from iCloud.
+            if let prevPart = reusableExistingPart(for: res, on: remaining) {
                 parts.append(prevPart)
                 continue
             }
@@ -2608,13 +2681,19 @@ final class SyncEngine: ObservableObject {
             defer { try? FileManager.default.removeItem(at: staged.url) }
             parts.append(Part(hash: staged.hash, type: res.type.rawValue, size: staged.size))
 
+            let preferredPath = Self.targetName(res, primaryBase: base, isPrimary: i == 0, captureDate: captureDate)
+            let supersededSidecarHash: String? = (res.type == .adjustmentData)
+                ? existingEntry?.parts.first(where: { $0.type == PHAssetResourceType.adjustmentData.rawValue && $0.hash != staged.hash })?.hash
+                : nil
+
             let liveTargets = remaining.filter { !$0.unavailable }
             if liveTargets.count <= 1 {
                 for rt in liveTargets {
                     do {
-                        let uploaded = try await place(
-                            staged, res: res, asset: asset, primaryBase: base,
-                            isPrimary: i == 0, tracker: tracker, on: rt)
+                        let uploaded = try await placeStagedFile(
+                            staged, assetID: id, preferredPath: preferredPath, captureDate: captureDate,
+                            logLabel: res.originalFilename, supersededSidecarHash: supersededSidecarHash,
+                            tracker: tracker, on: rt)
                         if uploaded { writtenBytesByDest[rt.key, default: 0] += Int64(staged.size) }
                     } catch {
                         if !(await rt.backend.isAvailable()) {
@@ -2631,9 +2710,10 @@ final class SyncEngine: ObservableObject {
                     for rt in liveTargets {
                         destGroup.addTask { @MainActor in
                             do {
-                                let uploaded = try await self.place(
-                                    staged, res: res, asset: asset, primaryBase: base,
-                                    isPrimary: i == 0, tracker: tracker, on: rt)
+                                let uploaded = try await self.placeStagedFile(
+                                    staged, assetID: id, preferredPath: preferredPath, captureDate: captureDate,
+                                    logLabel: res.originalFilename, supersededSidecarHash: supersededSidecarHash,
+                                    tracker: tracker, on: rt)
                                 return (rt, .success(uploaded))
                             } catch {
                                 return (rt, .failure(error))
@@ -2654,6 +2734,42 @@ final class SyncEngine: ObservableObject {
                             remaining.removeAll { $0 === rt }
                         }
                     }
+                }
+            }
+        }
+
+        // Export deterministic `.xmp` sidecar into `{year}/{month}/xmp/<base>.xmp`.
+        try pauseCheck()
+        if xmpUpToDateOnAllTargets {
+            parts.append(xmpPart)
+        } else {
+            try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            let xmpURL = stagingDir.appendingPathComponent("\(UUID().uuidString).xmp")
+            try xmpData.write(to: xmpURL, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: xmpURL) }
+
+            let stagedXMP = StagedFile(url: xmpURL, size: xmpSize, hash: xmpHash)
+            parts.append(xmpPart)
+            let xmpPath = FileNames.sidecarOrganizedPath(fileName: "\(base).xmp", captureDate: captureDate)
+            let prevXMPHash = existingEntry?.parts
+                .first(where: { $0.type == XMPSidecar.partType && $0.hash != xmpHash })?.hash
+
+            let liveTargets = remaining.filter { !$0.unavailable }
+            for rt in liveTargets {
+                do {
+                    let uploaded = try await placeStagedFile(
+                        stagedXMP, assetID: id, preferredPath: xmpPath, captureDate: captureDate,
+                        logLabel: "\(base).xmp", supersededSidecarHash: prevXMPHash,
+                        tracker: tracker, on: rt)
+                    if uploaded { writtenBytesByDest[rt.key, default: 0] += Int64(xmpSize) }
+                } catch {
+                    if !(await rt.backend.isAvailable()) {
+                        markUnavailable(rt, "connection lost during copy")
+                    } else {
+                        failed.append((rt, error))
+                        log.error("\(rt.name): \(base).xmp failed: \(ErrorInfo.describe(error))")
+                    }
+                    remaining.removeAll { $0 === rt }
                 }
             }
         }
@@ -2775,31 +2891,49 @@ final class SyncEngine: ObservableObject {
     }
 
     /// Put one staged file on one destination: dedupe by content (including against concurrent workers),
-    /// else atomically reserve a collision-free filename and perform a verified upload.
+    /// replace a superseded sidecar (`.xmp` / `.aae`) belonging to the same asset if updated, else
+    /// atomically reserve a collision-free filename and perform a verified upload.
     /// Returns `true` when new bytes were written to `rt`.
-    private func place(_ staged: StagedFile, res: PHAssetResource, asset: PHAsset, primaryBase: String,
-                       isPrimary: Bool, tracker: AttemptTracker, on rt: DestRuntime) async throws -> Bool {
+    private func placeStagedFile(_ staged: StagedFile, assetID: String, preferredPath: String, captureDate: Date?,
+                                 logLabel: String, supersededSidecarHash: String?,
+                                 tracker: AttemptTracker, on rt: DestRuntime) async throws -> Bool {
         let marker = "\(rt.key):\(staged.hash)"
         _ = await rt.hashGate.waitIfInFlight(key: staged.hash)
         if let existing = store.placement(rt.key, hash: staged.hash),
            rt.names.contains(FileNames.key(existing)),
            rt.sizes[FileNames.key(existing)].map({ $0 == staged.size }) ?? true {
             if !tracker.markers.contains(marker) {      // a file we just wrote for this asset isn't a duplicate
-                recordDuplicate("Duplicate skipped at \(rt.name): \(res.originalFilename) is identical to \(existing)")
+                recordDuplicate("Duplicate skipped at \(rt.name): \(logLabel) is identical to \(existing)")
             }
             return false
         }
         rt.hashGate.begin(key: staged.hash)
         defer { rt.hashGate.end(key: staged.hash) }
 
-        let preferred = Self.targetName(res, primaryBase: primaryBase, isPrimary: isPrimary)
+        // If this asset previously placed an older `.xmp` or `.aae` sidecar with a different hash
+        // (and no other asset references that hash), remove that superseded sidecar after proving its
+        // hash matches so the updated sidecar takes its clean canonical path instead of accumulating `_<stamp>` copies.
+        if let oldHash = supersededSidecarHash,
+           !store.isHashReferencedByOtherEntry(oldHash, excluding: assetID),
+           let oldName = store.placement(rt.key, hash: oldHash) {
+            if rt.names.contains(FileNames.key(oldName)),
+               (try? await rt.backend.hash(of: oldName, noCache: false)) == oldHash {
+                if (try? await rt.backend.delete(name: oldName)) != nil {
+                    rt.removeFile(name: oldName)
+                    store.dropPlacements(dest: rt.key, hashes: [oldHash])
+                }
+            } else if !rt.names.contains(FileNames.key(oldName)) {
+                store.dropPlacements(dest: rt.key, hashes: [oldHash])
+            }
+        }
+
         let resolved = try await resolveAndReserveTargetName(
-            preferred, stamp: Int(asset.creationDate?.timeIntervalSince1970 ?? 0),
+            preferredPath, stamp: Int(captureDate?.timeIntervalSince1970 ?? 0),
             size: staged.size, hash: staged.hash, in: rt)
         var wroteBytes = false
         if !resolved.alreadyPresent {
             do {
-                try await rt.backend.upload(local: staged.url, as: resolved.name, size: staged.size, hash: staged.hash, date: asset.creationDate)
+                try await rt.backend.upload(local: staged.url, as: resolved.name, size: staged.size, hash: staged.hash, date: captureDate)
                 rt.recordFile(name: resolved.name, size: staged.size)
                 wroteBytes = true
             } catch {
@@ -2857,14 +2991,21 @@ final class SyncEngine: ObservableObject {
         )
     }
 
-    nonisolated private static func targetName(_ res: PHAssetResource, primaryBase: String, isPrimary: Bool) -> String {
-        let clean = FileNames.sanitize(res.originalFilename)
-        if isPrimary { return clean }
-        if res.type == .fullSizePhoto || res.type == .fullSizeVideo {
-            let ext = (clean as NSString).pathExtension
-            return FileNames.sanitize("\(primaryBase)-edited" + (ext.isEmpty ? "" : ".\(ext)"))
+    nonisolated private static func targetName(_ res: PHAssetResource, primaryBase: String, isPrimary: Bool, captureDate: Date?) -> String {
+        if res.type == .adjustmentData {
+            return FileNames.sidecarOrganizedPath(fileName: "\(primaryBase).aae", captureDate: captureDate)
         }
-        return clean
+        let clean = FileNames.sanitize(res.originalFilename)
+        let leaf: String
+        if isPrimary {
+            leaf = clean
+        } else if res.type == .fullSizePhoto || res.type == .fullSizeVideo {
+            let ext = (clean as NSString).pathExtension
+            leaf = FileNames.sanitize("\(primaryBase)-edited" + (ext.isEmpty ? "" : ".\(ext)"))
+        } else {
+            leaf = clean
+        }
+        return FileNames.dateOrganizedPath(fileName: leaf, captureDate: captureDate)
     }
 
     /// Picks and atomically reserves a destination filename that doesn't collide (case-insensitively) with
@@ -2904,11 +3045,8 @@ final class SyncEngine: ObservableObject {
             return claimed
         }
 
-        let base = (name as NSString).deletingPathExtension
-        let ext = (name as NSString).pathExtension
         func candidate(_ suffix: String) -> String {
-            let n = "\(base)_\(stamp)\(suffix)"
-            return ext.isEmpty ? n : "\(n).\(ext)"
+            FileNames.appendingSuffix(to: name, suffix: "_\(stamp)\(suffix)")
         }
         var result = candidate("")
         var n = 1
@@ -2954,7 +3092,8 @@ final class SyncEngine: ObservableObject {
             if let existing = store.placement(rt.key, hash: hash), rt.names.contains(FileNames.key(existing)) {
                 saved = true; continue
             }
-            let preferred = FileNames.sanitize("\(base)-preview.\(preview.ext)")
+            let captureDate = asset.creationDate ?? asset.modificationDate
+            let preferred = FileNames.dateOrganizedPath(fileName: "\(base)-preview.\(preview.ext)", captureDate: captureDate)
             do {
                 _ = await rt.hashGate.waitIfInFlight(key: hash)
                 if let existing = store.placement(rt.key, hash: hash), rt.names.contains(FileNames.key(existing)) {
@@ -2968,7 +3107,7 @@ final class SyncEngine: ObservableObject {
                     size: size, hash: hash, in: rt)
                 if !resolved.alreadyPresent {
                     do {
-                        try await rt.backend.upload(local: staged, as: resolved.name, size: size, hash: hash, date: asset.creationDate)
+                        try await rt.backend.upload(local: staged, as: resolved.name, size: size, hash: hash, date: asset.creationDate ?? asset.modificationDate)
                         rt.recordFile(name: resolved.name, size: size)
                         uploadedNew = true
                     } catch {
@@ -3023,18 +3162,23 @@ final class SyncEngine: ObservableObject {
     }
 
     // MARK: One item
-    private enum ItemOutcome { case synced, failed, waitingForCloud, vanished }
+    private enum ItemOutcome { case synced(newlySynced: Bool), failed, waitingForCloud, vanished }
 
     /// Syncs one asset to every destination that still needs it and does the ledger bookkeeping.
     /// Counts update live. Throws only for run-level problems.
     private func syncOne(id: String, asset: PHAsset?) async throws -> ItemOutcome {
         guard let asset else { return .vanished }                   // vanished from the library
         let wasTracked = store.isFailing(id)
+        let liveKeys = active.filter { !$0.unavailable }.map(\.key)
+        let isSidecarBackfillOnly = store.needsSidecarBackfill(id)
+            && !liveKeys.isEmpty
+            && store.isComplete(id, dests: liveKeys)
+            && !store.needsEditRefresh(id, modifiedAt: asset.modificationDate)
         let tracker = AttemptTracker()
         do {
             try await exportWithRetry(id: id, asset: asset, tracker: tracker)
             if wasTracked && !store.isFailing(id) { refreshCounts() }   // live decrease
-            return .synced
+            return .synced(newlySynced: !isSidecarBackfillOnly)
         } catch SyncError.paused {
             throw SyncError.paused
         } catch is CancellationError {
@@ -3242,8 +3386,9 @@ final class SyncEngine: ObservableObject {
             }
 
             let needed = Set(Self.exportPlan(PHAssetResource.assetResources(for: asset)).map { $0.type.rawValue })
+                .union([XMPSidecar.partType])
             if !needed.isSubset(of: Set(entry.parts.map(\.type))) {
-                store.markNeedsEditSync(id)                         // legacy entry gained edits: re-sync on next run
+                store.markNeedsEditSync(id)                         // legacy/pre-sidecar entry gained edits or lacks XMP: re-sync on next run
                 continue
             }
 

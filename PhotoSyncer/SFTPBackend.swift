@@ -139,6 +139,7 @@ nonisolated final class SFTPBackend: DestinationBackend, @unchecked Sendable {
     private var pool: AsyncResourcePool<SFTPClient>?
     private var execHashCoordinator: RemoteExecHashCoordinator?
     private var resolvedSFTPBase: String?
+    private var ensuredDirs = Set<String>()
     /// Strict SFTP v3 servers reject Citadel's rename (it always sends a v5-style flags field).
     /// Once we see that, files are written under their final name directly, guarded by a marker.
     private let renameUnsupported = AtomicFlag()
@@ -172,6 +173,7 @@ nonisolated final class SFTPBackend: DestinationBackend, @unchecked Sendable {
             pool = createdPool
             execHashCoordinator = RemoteExecHashCoordinator()
             resolvedSFTPBase = realBase
+            ensuredDirs.removeAll()
         }
     }
 
@@ -183,8 +185,17 @@ nonisolated final class SFTPBackend: DestinationBackend, @unchecked Sendable {
             ssh = nil
             execHashCoordinator = nil
             resolvedSFTPBase = nil
+            ensuredDirs.removeAll()
             return (p, c)
         }
+    }
+
+    private func isDirEnsured(_ relDir: String) -> Bool {
+        stateLock.withLock { ensuredDirs.contains(relDir) }
+    }
+
+    private func markDirEnsured(_ relDir: String) {
+        _ = stateLock.withLock { ensuredDirs.insert(relDir) }
     }
 
     private func withChannel<T: Sendable>(_ op: @Sendable (SFTPClient) async throws -> T) async throws -> T {
@@ -304,27 +315,70 @@ nonisolated final class SFTPBackend: DestinationBackend, @unchecked Sendable {
         }) == true
     }
 
+    /// Ensures any `{year}/{month}` parent directories inside `base` exist before writing a file.
+    private func ensureParentDirectories(for relativePath: String, using sftp: SFTPClient) async throws {
+        let (relDir, _) = FileNames.splitRelativePath(relativePath)
+        guard !relDir.isEmpty, !isDirEnsured(relDir) else { return }
+        var cur = ""
+        for comp in relDir.split(separator: "/").map(String.init) where !comp.isEmpty && comp != "." && comp != ".." {
+            cur = cur.isEmpty ? comp : "\(cur)/\(comp)"
+            if isDirEnsured(cur) { continue }
+            let remoteDir = path(cur)
+            if (try? await withTimeout(30) { try await sftp.getAttributes(at: remoteDir) }) == nil {
+                do {
+                    try await withTimeout(30) { try await sftp.createDirectory(atPath: remoteDir) }
+                } catch is SFTPMessage.Status {
+                    // Another concurrent worker may have just created the same `{year}/{month}` folder.
+                    guard (try? await withTimeout(30) { try await sftp.getAttributes(at: remoteDir) }) != nil else {
+                        throw SyncError.message("Cannot create the remote folder \(cur) on \(host)")
+                    }
+                } catch {
+                    throw Self.map(error, pinned: pinnedKey != nil)
+                }
+            }
+            markDirEnsured(cur)
+        }
+    }
+
     // MARK: Listing
-    private func rawList(using sftp: SFTPClient) async throws -> [RemoteFile] {
-        let p = listPath
+    private func rawList(using sftp: SFTPClient, relativeDir: String = "") async throws -> [RemoteFile] {
+        let p = relativeDir.isEmpty ? listPath : path(relativeDir)
         let names: [SFTPMessage.Name]
         do { names = try await withTimeout(60) { try await sftp.listDirectory(atPath: p) } }
         catch { throw Self.map(error, pinned: pinnedKey != nil) }
-        var seen = Set<String>()
+        var seenFiles = Set<String>()
+        var subdirs: [String] = []
         var out: [RemoteFile] = []
         for n in names {
             for c in n.components where c.filename != "." && c.filename != ".." {
-                let isRegular = c.longname.first == "-" || ((c.attributes.permissions ?? 0) & 0o170000) == 0o100000
-                guard isRegular, seen.insert(c.filename).inserted else { continue }
-                out.append(RemoteFile(name: c.filename, size: c.attributes.size ?? 0))
+                let mode = (c.attributes.permissions ?? 0) & 0o170000
+                let isSymlink = c.longname.first == "l" || mode == 0o120000
+                if isSymlink { continue }
+                let isDir = c.longname.first == "d" || mode == 0o040000
+                let isRegular = c.longname.first == "-" || mode == 0o100000
+                let rel = relativeDir.isEmpty ? c.filename : "\(relativeDir)/\(c.filename)"
+                if isDir {
+                    if !c.filename.hasPrefix("."), c.filename != "@eaDir", c.filename != "#recycle" {
+                        subdirs.append(rel)
+                        markDirEnsured(rel)
+                    }
+                } else if isRegular, seenFiles.insert(c.filename).inserted {
+                    out.append(RemoteFile(name: rel, size: c.attributes.size ?? 0))
+                }
             }
+        }
+        for sub in subdirs {
+            let nested = try await rawList(using: sftp, relativeDir: sub)
+            out.append(contentsOf: nested)
         }
         return out
     }
 
     func list() async throws -> [RemoteFile] {
         try await withChannel { sftp in
-            try await self.rawList(using: sftp).filter { !$0.name.hasPrefix(".") }
+            try await self.rawList(using: sftp).filter {
+                !FileNames.splitRelativePath($0.name).fileName.hasPrefix(".")
+            }
         }
     }
 
@@ -376,18 +430,27 @@ nonisolated final class SFTPBackend: DestinationBackend, @unchecked Sendable {
         try? await withTimeout(30) { try await sftp.remove(at: remote) }
     }
 
+    private func applyTimestamp(_ date: Date?, to remotePath: String, using sftp: SFTPClient) async {
+        guard let safe = FileTimestamps.sftpSafeDate(date) else { return }
+        let attrs = SFTPFileAttributes(
+            accessModificationTime: .init(accessTime: safe, modificationTime: safe)
+        )
+        try? await withTimeout(15) { try await sftp.setAttributes(at: remotePath, to: attrs) }
+    }
+
     func upload(local: URL, as name: String, size: UInt64, hash: String, date: Date?) async throws {
         try await withChannel { sftp in
-            try await self.uploadOnChannel(sftp: sftp, local: local, as: name, size: size, hash: hash)
+            try await self.uploadOnChannel(sftp: sftp, local: local, as: name, size: size, hash: hash, date: date)
         }
     }
 
-    private func uploadOnChannel(sftp: SFTPClient, local: URL, as name: String, size: UInt64, hash: String) async throws {
+    private func uploadOnChannel(sftp: SFTPClient, local: URL, as name: String, size: UInt64, hash: String, date: Date?) async throws {
+        try await ensureParentDirectories(for: name, using: sftp)
         let final = path(name)
 
         if !renameUnsupported.value {
             let token = UUID().uuidString.prefix(8)
-            let partialName = ".\(name).\(token).partial"
+            let partialName = FileNames.siblingDotPath(for: name, suffix: ".\(token).partial")
             let partial = path(partialName)
             var renamed = false
             do {
@@ -395,12 +458,16 @@ nonisolated final class SFTPBackend: DestinationBackend, @unchecked Sendable {
                 do {
                     try await withTimeout(30) { try await sftp.rename(at: partial, to: final) }
                     renamed = true
+                    await applyTimestamp(date, to: final, using: sftp)
                     return
                 } catch is SFTPMessage.Status {
                     if (try? await withTimeout(30) { try await sftp.getAttributes(at: final) }) != nil {
                         let matches = (try? await remoteHashAndSize(using: sftp, fileName: name, knownSize: size).hash) == hash
                         await removeQuietly(using: sftp, partial)
-                        if matches { return }
+                        if matches {
+                            await applyTimestamp(date, to: final, using: sftp)
+                            return
+                        }
                         throw SyncError.message("\(name) already exists on the SFTP server")
                     }
                     renameUnsupported.value = true            // fall through to direct mode below
@@ -413,19 +480,23 @@ nonisolated final class SFTPBackend: DestinationBackend, @unchecked Sendable {
         }
 
         // Direct mode (strict SFTP v3 servers without rename). Never overwrite something already there unless its checksum matches.
-        let marker = path(".\(name).inflight")
+        let marker = path(FileNames.siblingDotPath(for: name, suffix: ".inflight"))
         if (try? await withTimeout(30) { try await sftp.getAttributes(at: marker) }) != nil {
             await removeQuietly(using: sftp, final)
             await removeQuietly(using: sftp, marker)
         }
         if (try? await withTimeout(30) { try await sftp.getAttributes(at: final) }) != nil {
-            if (try? await remoteHashAndSize(using: sftp, fileName: name, knownSize: size).hash) == hash { return }
+            if (try? await remoteHashAndSize(using: sftp, fileName: name, knownSize: size).hash) == hash {
+                await applyTimestamp(date, to: final, using: sftp)
+                return
+            }
             throw SyncError.message("\(name) already exists on the SFTP server")
         }
         do {
             let m = try await withTimeout(30) { try await sftp.openFile(filePath: marker, flags: [.write, .create, .truncate]) }
             try await withTimeout(30) { try await m.close() }
             try await writeAndVerify(using: sftp, local: local, fileName: name, size: size, hash: hash)
+            await applyTimestamp(date, to: final, using: sftp)
             await removeQuietly(using: sftp, marker)
         } catch {
             await removeQuietly(using: sftp, final)
@@ -611,7 +682,8 @@ nonisolated final class SFTPBackend: DestinationBackend, @unchecked Sendable {
         let out = try FileHandle(forWritingTo: local)
         defer { try? out.close() }
 
-        let knownSize = (try? await withTimeout(30) { try await sftp.getAttributes(at: remote) })?.size
+        let remoteAttrs = try? await withTimeout(30) { try await sftp.getAttributes(at: remote) }
+        let knownSize = remoteAttrs?.size
         let f = try await withTimeout(30) { try await sftp.openFile(filePath: remote, flags: .read) }
         do {
             if let fileSize = knownSize {
@@ -649,7 +721,7 @@ nonisolated final class SFTPBackend: DestinationBackend, @unchecked Sendable {
             try? await withTimeout(5) { try await f.close() }
             throw Self.map(error, pinned: pinnedKey != nil)
         }
-        return nil
+        return remoteAttrs?.accessModificationTime?.modificationTime
     }
 
     func delete(name: String) async throws {
@@ -697,13 +769,16 @@ nonisolated final class SFTPBackend: DestinationBackend, @unchecked Sendable {
         guard let p = currentPool else { return }
         _ = try? await p.withResource { sftp in
             guard let all = try? await self.rawList(using: sftp) else { return }
-            for f in all where f.name.hasPrefix(".") {
-                if f.name.hasSuffix(".partial") {
+            for f in all {
+                let (dir, leaf) = FileNames.splitRelativePath(f.name)
+                guard leaf.hasPrefix(".") else { continue }
+                if leaf.hasSuffix(".partial") {
                     await self.removeQuietly(using: sftp, self.path(f.name))
-                } else if f.name.hasSuffix(".inflight") {
+                } else if leaf.hasSuffix(".inflight") {
                     // An upload was interrupted: its half-written target must not be mistaken for a real file.
-                    let target = String(f.name.dropFirst().dropLast(".inflight".count))
-                    await self.removeQuietly(using: sftp, self.path(target))
+                    let targetLeaf = String(leaf.dropFirst().dropLast(".inflight".count))
+                    let targetRel = dir.isEmpty ? targetLeaf : "\(dir)/\(targetLeaf)"
+                    await self.removeQuietly(using: sftp, self.path(targetRel))
                     await self.removeQuietly(using: sftp, self.path(f.name))
                 }
             }

@@ -901,4 +901,212 @@ struct CrashRecoveryTests {
         #expect(!idle.isAppNapExempt)
         #expect(!idle.isPreventingIdleSystemSleep)
     }
+
+    @Test func fileTimestampsPreservedAcrossFolderUploadDownloadAndSFTPRangeGuards() async throws {
+        // SFTP v3 UInt32 date bounds guard (prevents overflow traps on pre-1970 or out-of-range dates).
+        let validPast = Date(timeIntervalSince1970: 1_624_123_585)
+        #expect(FileTimestamps.sftpSafeDate(validPast) == validPast)
+        #expect(FileTimestamps.sftpSafeDate(Date(timeIntervalSince1970: -500)) == nil)
+        #expect(FileTimestamps.sftpSafeDate(Date(timeIntervalSince1970: 0)) == nil)
+        #expect(FileTimestamps.sftpSafeDate(Date(timeIntervalSince1970: Double(UInt32.max) + 100)) == nil)
+
+        // Preferred capture date picks the earlier valid timestamp across crtime/mtime.
+        let earlier = Date(timeIntervalSince1970: 1_600_000_000)
+        let later = Date(timeIntervalSince1970: 1_750_000_000)
+        #expect(FileTimestamps.preferredCaptureDate(creation: later, modification: earlier) == earlier)
+        #expect(FileTimestamps.preferredCaptureDate(creation: earlier, modification: later) == earlier)
+        #expect(FileTimestamps.preferredCaptureDate(creation: nil, modification: earlier) == earlier)
+
+        // End-to-end FolderBackend upload sets BOTH creationDate and modificationDate after rename.
+        let srcDir = try makeTempDir()
+        let dstDir = try makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(at: srcDir)
+            try? FileManager.default.removeItem(at: dstDir)
+        }
+        let payload = Data("timestamp-test-photo".utf8)
+        let srcFile = srcDir.appendingPathComponent("src.jpg")
+        try payload.write(to: srcFile)
+        let hash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+
+        let backend = FolderBackend(url: dstDir, securityScoped: false)
+        try await backend.connect()
+        try await backend.upload(local: srcFile, as: "IMG_2021.JPG", size: UInt64(payload.count), hash: hash, date: validPast)
+
+        let finalURL = dstDir.appendingPathComponent("IMG_2021.JPG")
+        let attrs = try FileManager.default.attributesOfItem(atPath: finalURL.path)
+        let cr = try #require(attrs[.creationDate] as? Date)
+        let mod = try #require(attrs[.modificationDate] as? Date)
+        #expect(abs(cr.timeIntervalSince(validPast)) < 1.0)
+        #expect(abs(mod.timeIntervalSince(validPast)) < 1.0)
+
+        let dlURL = srcDir.appendingPathComponent("dl.jpg")
+        let dlDate = try await backend.download(name: "IMG_2021.JPG", to: dlURL)
+        #expect(dlDate.map { abs($0.timeIntervalSince(validPast)) < 1.0 } == true)
+    }
+
+    @Test func yearMonthSubfolderCreationRecursiveListingCleanupAndCollisions() async throws {
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let july2026 = utcCal.date(from: DateComponents(year: 2026, month: 7, day: 14, hour: 12, minute: 0, second: 0))!
+        let jan2024 = utcCal.date(from: DateComponents(year: 2024, month: 1, day: 5, hour: 8, minute: 30, second: 0))!
+
+        #expect(FileNames.dateOrganizedPath(fileName: "IMG_0019.HEIC", captureDate: july2026, calendar: utcCal) == "2026/07/IMG_0019.HEIC")
+        #expect(FileNames.dateOrganizedPath(fileName: "IMG_0019.MOV", captureDate: jan2024, calendar: utcCal) == "2024/01/IMG_0019.MOV")
+        #expect(FileNames.dateOrganizedPath(fileName: "IMG_0019.JPG", captureDate: nil, calendar: utcCal) == "Unknown Date/IMG_0019.JPG")
+        #expect(FileNames.siblingDotPath(for: "2026/07/IMG_0019.HEIC", suffix: ".abcd.partial") == "2026/07/.IMG_0019.HEIC.abcd.partial")
+        #expect(FileNames.siblingDotPath(for: "legacy.jpg", suffix: ".inflight") == ".legacy.jpg.inflight")
+        #expect(FileNames.appendingSuffix(to: "2026/07/IMG_0019.HEIC", suffix: "_123_1") == "2026/07/IMG_0019_123_1.HEIC")
+        #expect(FileNames.appendingSuffix(to: "v1.0/README", suffix: "_123") == "v1.0/README_123")
+
+        let srcDir = try makeTempDir()
+        let dstDir = try makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(at: srcDir)
+            try? FileManager.default.removeItem(at: dstDir)
+        }
+
+        // Seed a legacy root-level file AND a stale nested `.partial` file.
+        try Data("legacy-root".utf8).write(to: dstDir.appendingPathComponent("legacy_root.jpg"))
+        let nestedDir = dstDir.appendingPathComponent("2026/07", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        let stalePartial = nestedDir.appendingPathComponent(".IMG_0019.HEIC.deadbeef.partial")
+        try Data("partial".utf8).write(to: stalePartial)
+
+        let backend = FolderBackend(url: dstDir, securityScoped: false)
+        try await backend.connect()
+        await backend.cleanup()
+        #expect(!FileManager.default.fileExists(atPath: stalePartial.path))
+
+        // Upload into a brand-new `2024/01/` directory that doesn't exist yet.
+        let payload = Data("nested-photo-bytes".utf8)
+        let srcFile = srcDir.appendingPathComponent("in.heic")
+        try payload.write(to: srcFile)
+        let hash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let relPath = FileNames.dateOrganizedPath(fileName: "IMG_0019.HEIC", captureDate: jan2024, calendar: utcCal)
+
+        try await backend.upload(local: srcFile, as: relPath, size: UInt64(payload.count), hash: hash, date: jan2024)
+        #expect(FileManager.default.fileExists(atPath: dstDir.appendingPathComponent("2024/01/IMG_0019.HEIC").path))
+        #expect(try await backend.hash(of: relPath, noCache: true) == hash)
+
+        // Recursive list returns both legacy root files and nested `{year}/{month}` files.
+        let listed = Set((try await backend.list()).map(\.name))
+        #expect(listed == ["legacy_root.jpg", "2024/01/IMG_0019.HEIC"])
+
+        // Delete removes nested file cleanly.
+        try await backend.delete(name: relPath)
+        #expect(!FileManager.default.fileExists(atPath: dstDir.appendingPathComponent("2024/01/IMG_0019.HEIC").path))
+    }
+
+    @Test func xmpAndAaeSidecarPathsDeterministicXMLAndNestedFolderUpload() async throws {
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let july2026 = utcCal.date(from: DateComponents(year: 2026, month: 7, day: 14, hour: 13, minute: 26, second: 25))!
+        let modDate = utcCal.date(from: DateComponents(year: 2026, month: 8, day: 2, hour: 9, minute: 15, second: 0))!
+
+        #expect(FileNames.sidecarOrganizedPath(fileName: "IMG_0019.aae", captureDate: july2026, calendar: utcCal) == "2026/07/aae/IMG_0019.aae")
+        #expect(FileNames.sidecarOrganizedPath(fileName: "IMG_0019.xmp", captureDate: july2026, calendar: utcCal) == "2026/07/xmp/IMG_0019.xmp")
+        #expect(FileNames.sidecarOrganizedPath(fileName: "IMG_0019.xmp", captureDate: nil, calendar: utcCal) == "Unknown Date/xmp/IMG_0019.xmp")
+
+        let meta = XMPSidecar.Metadata(
+            assetIdentifier: "ASSET-UUID-123/L0/001",
+            originalFilename: "IMG_0019.HEIC",
+            mediaType: "photo",
+            subtypes: ["livePhoto", "hdr"],
+            pixelWidth: 4032,
+            pixelHeight: 3024,
+            duration: 0,
+            creationDate: july2026,
+            modificationDate: modDate,
+            isFavorite: true,
+            isHidden: false,
+            albums: ["Summer & Sun <2026>", "Family's \"Favorites\"", "Summer & Sun <2026>"],
+            burstIdentifier: nil,
+            latitude: 37.7749,
+            longitude: -122.4194,
+            altitude: 15.25
+        )
+        let data1 = XMPSidecar.render(meta, timeZone: TimeZone(secondsFromGMT: -7 * 3600)!)
+        let data2 = XMPSidecar.render(meta, timeZone: TimeZone(secondsFromGMT: -7 * 3600)!)
+        #expect(data1 == data2)   // deterministic bytes -> stable SHA-256 across sync runs
+
+        let xml = try #require(String(data: data1, encoding: .utf8))
+        #expect(xml.contains("exif:DateTimeOriginal=\"2026-07-14T06:26:25-07:00\""))
+        #expect(xml.contains("xmp:Rating=\"5\""))
+        #expect(xml.contains("xmp:Label=\"Favorite\""))
+        #expect(xml.contains("exif:GPSLatitude=\"37,46.494000N\""))
+        #expect(xml.contains("exif:GPSLongitude=\"122,25.164000W\""))
+        #expect(xml.contains("exif:GPSAltitude=\"1525/100\""))
+        #expect(xml.contains("exif:GPSAltitudeRef=\"0\""))
+        #expect(xml.contains("<rdf:li>Family&apos;s &quot;Favorites&quot;</rdf:li>"))
+        #expect(xml.contains("<rdf:li>Albums|Summer &amp; Sun &lt;2026&gt;</rdf:li>"))
+
+        // Validate generated XMP is strictly well-formed XML via Foundation's XMLDocument.
+        _ = try XMLDocument(data: data1, options: [])
+
+        // End-to-end upload of both `.xmp` and `.aae` into `{year}/{month}/xmp/` and `{year}/{month}/aae/`.
+        let srcDir = try makeTempDir()
+        let dstDir = try makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(at: srcDir)
+            try? FileManager.default.removeItem(at: dstDir)
+        }
+        let xmpSrc = srcDir.appendingPathComponent("in.xmp")
+        try data1.write(to: xmpSrc)
+        let xmpHash = SHA256.hash(data: data1).map { String(format: "%02x", $0) }.joined()
+
+        let aaeBytes = Data("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>".utf8)
+        let aaeSrc = srcDir.appendingPathComponent("in.aae")
+        try aaeBytes.write(to: aaeSrc)
+        let aaeHash = SHA256.hash(data: aaeBytes).map { String(format: "%02x", $0) }.joined()
+
+        let backend = FolderBackend(url: dstDir, securityScoped: false)
+        try await backend.connect()
+        try await backend.upload(local: xmpSrc, as: "2026/07/xmp/IMG_0019.xmp", size: UInt64(data1.count), hash: xmpHash, date: july2026)
+        try await backend.upload(local: aaeSrc, as: "2026/07/aae/IMG_0019.aae", size: UInt64(aaeBytes.count), hash: aaeHash, date: july2026)
+
+        let listed = Set((try await backend.list()).map(\.name))
+        #expect(listed == ["2026/07/xmp/IMG_0019.xmp", "2026/07/aae/IMG_0019.aae"])
+        #expect(try await backend.hash(of: "2026/07/xmp/IMG_0019.xmp", noCache: true) == xmpHash)
+        #expect(try await backend.hash(of: "2026/07/aae/IMG_0019.aae", noCache: true) == aaeHash)
+
+        // GPS minutes rollover guard: 37.999999999 must roll over to 38,00.000000N rather than 37,60.000000N.
+        var rolloverMeta = meta
+        rolloverMeta.latitude = 37.999999999
+        let rolloverXML = try #require(String(data: XMPSidecar.render(rolloverMeta, timeZone: TimeZone(secondsFromGMT: 0)!), encoding: .utf8))
+        #expect(rolloverXML.contains("exif:GPSLatitude=\"38,00.000000N\""))
+
+        // Ledger backfill + shared-sidecar reference protection.
+        let storeDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: storeDir) }
+        let store = SyncedStore(legacyDestinationID: nil, directory: storeDir)
+        store.recordSynced(
+            id: "asset-pre-sidecar",
+            entry: Entry(parts: [Part(hash: "orig-h1", type: 1, size: 100)], verified: true, modifiedAt: july2026),
+            fingerprint: nil
+        )
+        #expect(store.needsSidecarBackfill("asset-pre-sidecar"))
+
+        store.recordSynced(
+            id: "asset-with-sidecars-1",
+            entry: Entry(parts: [
+                Part(hash: "orig-h2", type: 1, size: 100),
+                Part(hash: aaeHash, type: 7, size: UInt64(aaeBytes.count)),
+                Part(hash: xmpHash, type: XMPSidecar.partType, size: UInt64(data1.count)),
+            ], verified: true, modifiedAt: july2026),
+            fingerprint: nil
+        )
+        store.recordSynced(
+            id: "asset-with-sidecars-2",
+            entry: Entry(parts: [
+                Part(hash: "orig-h3", type: 1, size: 100),
+                Part(hash: aaeHash, type: 7, size: UInt64(aaeBytes.count)),
+                Part(hash: "xmp-other", type: XMPSidecar.partType, size: 120),
+            ], verified: true, modifiedAt: july2026),
+            fingerprint: nil
+        )
+        #expect(!store.needsSidecarBackfill("asset-with-sidecars-1"))
+        #expect(store.isHashReferencedByOtherEntry(aaeHash, excluding: "asset-with-sidecars-1"))
+        #expect(!store.isHashReferencedByOtherEntry(xmpHash, excluding: "asset-with-sidecars-1"))
+    }
 }
